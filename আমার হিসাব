@@ -1,0 +1,830 @@
+package com.bakirkhata.app
+
+import android.content.Context
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import org.json.JSONArray
+import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+data class TransactionItem(
+    val id: String,
+    val amount: Double,
+    val isDue: Boolean, // true = বাকি দিল (গ্রাহক পাবে/বাকি বাড়বে), false = জমা দিল (বাকি কমবে)
+    val note: String,
+    val dateText: String
+)
+
+data class CustomerAccount(
+    val id: String,
+    val name: String,
+    val phone: String,
+    val transactions: List<TransactionItem>
+) {
+    val totalDue: Double
+        get() = transactions.sumOf { if (it.isDue) it.amount else -it.amount }
+}
+
+private enum class FilterMode {
+    ALL, DUE_ONLY, SETTLED
+}
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent {
+            MaterialTheme(
+                colorScheme = lightColorScheme(
+                    primary = Color(0xFF0F766E),
+                    onPrimary = Color.White,
+                    primaryContainer = Color(0xFFCCFBF1),
+                    onPrimaryContainer = Color(0xFF042F2E),
+                    secondary = Color(0xFFB45309),
+                    background = Color(0xFFF8FAFC),
+                    surface = Color.White
+                )
+            ) {
+                BakirKhataApp()
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun BakirKhataApp() {
+    val context = LocalContext.current
+    var customers by remember { mutableStateOf(loadCustomers(context)) }
+    var selectedCustomerId by remember { mutableStateOf<String?>(null) }
+    var searchQuery by remember { mutableStateOf("") }
+    var filterMode by remember { mutableStateOf(FilterMode.ALL) }
+    var showAddCustomerDialog by remember { mutableStateOf(false) }
+
+    fun updateCustomers(newList: List<CustomerAccount>) {
+        customers = newList
+        saveCustomers(context, newList)
+    }
+
+    val activeCustomer = customers.find { it.id == selectedCustomerId }
+
+    if (activeCustomer != null) {
+        CustomerDetailScreen(
+            customer = activeCustomer,
+            onBack = { selectedCustomerId = null },
+            onAddTransaction = { amount, isDue, note ->
+                val tx = TransactionItem(
+                    id = "tx_${System.currentTimeMillis()}",
+                    amount = amount,
+                    isDue = isDue,
+                    note = note.ifBlank { if (isDue) "নতুন বাকি" else "টাকা জমা" },
+                    dateText = currentDateFormatted()
+                )
+                val updated = customers.map {
+                    if (it.id == activeCustomer.id) {
+                        it.copy(transactions = listOf(tx) + it.transactions)
+                    } else it
+                }
+                updateCustomers(updated)
+            },
+            onDeleteCustomer = {
+                updateCustomers(customers.filterNot { it.id == activeCustomer.id })
+                selectedCustomerId = null
+            }
+        )
+    } else {
+        val filteredCustomers = customers.filter { customer ->
+            val matchesQuery = searchQuery.isBlank() ||
+                customer.name.contains(searchQuery, ignoreCase = true) ||
+                customer.phone.contains(searchQuery, ignoreCase = true)
+
+            val matchesFilter = when (filterMode) {
+                FilterMode.ALL -> true
+                FilterMode.DUE_ONLY -> customer.totalDue > 0.0
+                FilterMode.SETTLED -> customer.totalDue <= 0.0
+            }
+            matchesQuery && matchesFilter
+        }
+
+        val totalReceivableDue = customers.sumOf { if (it.totalDue > 0) it.totalDue else 0.0 }
+        val totalCollected = customers.sumOf { c ->
+            c.transactions.filter { !it.isDue }.sumOf { it.amount }
+        }
+
+        Scaffold(
+            topBar = {
+                TopAppBar(
+                    title = {
+                        Column {
+                            Text(
+                                text = "বাকির খাতা",
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "হিসাব ও বাকির ডিজিটাল খাতা",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.85f)
+                            )
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = MaterialTheme.colorScheme.primary,
+                        titleContentColor = MaterialTheme.colorScheme.onPrimary
+                    )
+                )
+            },
+            floatingActionButton = {
+                FloatingActionButton(
+                    onClick = { showAddCustomerDialog = true },
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary
+                ) {
+                    Icon(Icons.Default.PersonAdd, contentDescription = "নতুন গ্রাহক যোগ করুন")
+                }
+            }
+        ) { innerPadding ->
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.background)
+                    .padding(innerPadding)
+                    .padding(horizontal = 16.dp)
+            ) {
+                Spacer(modifier = Modifier.height(12.dp))
+
+                // সামারি কার্ড
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    SummaryCard(
+                        title = "মোট বাকি পাবো",
+                        amount = totalReceivableDue,
+                        amountColor = Color(0xFFDC2626),
+                        containerColor = Color(0xFFFEF2F2),
+                        modifier = Modifier.weight(1f)
+                    )
+                    SummaryCard(
+                        title = "মোট জমা হয়েছে",
+                        amount = totalCollected,
+                        amountColor = Color(0xFF15803D),
+                        containerColor = Color(0xFFF0FDF4),
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                // সার্চ বক্স
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    placeholder = { Text("নাম বা মোবাইল নম্বর দিয়ে খুঁজুন...") },
+                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                    trailingIcon = {
+                        if (searchQuery.isNotEmpty()) {
+                            IconButton(onClick = { searchQuery = "" }) {
+                                Icon(Icons.Default.Clear, contentDescription = "মুছুন")
+                            }
+                        }
+                    },
+                    shape = RoundedCornerShape(12.dp)
+                )
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                // ফিল্টার চিপ
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilterChip(
+                        selected = filterMode == FilterMode.ALL,
+                        onClick = { filterMode = FilterMode.ALL },
+                        label = { Text("সব (${customers.size})") }
+                    )
+                    FilterChip(
+                        selected = filterMode == FilterMode.DUE_ONLY,
+                        onClick = { filterMode = FilterMode.DUE_ONLY },
+                        label = { Text("বাকি আছে") }
+                    )
+                    FilterChip(
+                        selected = filterMode == FilterMode.SETTLED,
+                        onClick = { filterMode = FilterMode.SETTLED },
+                        label = { Text("পরিশোধিত") }
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                if (filteredCustomers.isEmpty()) {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "কোনো গ্রাহকের হিসাব পাওয়া যায়নি",
+                            color = Color.Gray
+                        )
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        contentPadding = PaddingValues(bottom = 88.dp, top = 4.dp)
+                    ) {
+                        items(filteredCustomers, key = { it.id }) { customer ->
+                            CustomerRowCard(
+                                customer = customer,
+                                onClick = { selectedCustomerId = customer.id }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showAddCustomerDialog) {
+        AddCustomerDialog(
+            onDismiss = { showAddCustomerDialog = false },
+            onSave = { name, phone, openingDue ->
+                val initialList = if (openingDue > 0.0) {
+                    listOf(
+                        TransactionItem(
+                            id = "tx_${System.currentTimeMillis()}",
+                            amount = openingDue,
+                            isDue = true,
+                            note = "শুরুর বাকি",
+                            dateText = currentDateFormatted()
+                        )
+                    )
+                } else emptyList()
+
+                val newCustomer = CustomerAccount(
+                    id = "cust_${System.currentTimeMillis()}",
+                    name = name.trim(),
+                    phone = phone.trim(),
+                    transactions = initialList
+                )
+                updateCustomers(listOf(newCustomer) + customers)
+                showAddCustomerDialog = false
+            }
+        )
+    }
+}
+
+@Composable
+private fun SummaryCard(
+    title: String,
+    amount: Double,
+    amountColor: Color,
+    containerColor: Color,
+    modifier: Modifier = Modifier
+) {
+    Card(
+        modifier = modifier,
+        colors = CardDefaults.cardColors(containerColor = containerColor),
+        shape = RoundedCornerShape(14.dp)
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium,
+                color = Color.DarkGray
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = formatAmount(amount),
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold,
+                color = amountColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun CustomerRowCard(
+    customer: CustomerAccount,
+    onClick: () -> Unit
+) {
+    val due = customer.totalDue
+    val badgeColor = if (due > 0) Color(0xFFDC2626) else Color(0xFF15803D)
+    val statusText = if (due > 0) "বাকি: ${formatAmount(due)}" else "পরিশোধিত"
+
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+        shape = RoundedCornerShape(12.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.primaryContainer),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = customer.name.firstOrNull()?.toString() ?: "?",
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                )
+            }
+
+            Spacer(modifier = Modifier.width(12.dp))
+
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = customer.name,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (customer.phone.isNotBlank()) {
+                    Text(
+                        text = customer.phone,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color.Gray
+                    )
+                }
+            }
+
+            Text(
+                text = statusText,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold,
+                color = badgeColor
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun CustomerDetailScreen(
+    customer: CustomerAccount,
+    onBack: () -> Unit,
+    onAddTransaction: (amount: Double, isDue: Boolean, note: String) -> Unit,
+    onDeleteCustomer: () -> Unit
+) {
+    var showTxDialog by remember { mutableStateOf(false) }
+    var txIsDue by remember { mutableStateOf(true) }
+    var confirmDelete by remember { mutableStateOf(false) }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = {
+                    Column {
+                        Text(customer.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (customer.phone.isNotBlank()) {
+                            Text(
+                                text = customer.phone,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.85f)
+                            )
+                        }
+                    }
+                },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "পেছনে যান")
+                    }
+                },
+                actions = {
+                    IconButton(onClick = { confirmDelete = true }) {
+                        Icon(Icons.Default.Delete, contentDescription = "গ্রাহক মুছুন")
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    titleContentColor = MaterialTheme.colorScheme.onPrimary,
+                    navigationIconContentColor = MaterialTheme.colorScheme.onPrimary,
+                    actionIconContentColor = MaterialTheme.colorScheme.onPrimary
+                )
+            )
+        },
+        bottomBar = {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color.White)
+                    .padding(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Button(
+                    onClick = {
+                        txIsDue = true
+                        showTxDialog = true
+                    },
+                    modifier = Modifier.weight(1f),
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626))
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = null)
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("বাকি দিলাম")
+                }
+
+                Button(
+                    onClick = {
+                        txIsDue = false
+                        showTxDialog = true
+                    },
+                    modifier = Modifier.weight(1f),
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF15803D))
+                ) {
+                    Icon(Icons.Default.Payments, contentDescription = null)
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("জমা নিলাম")
+                }
+            }
+        }
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(MaterialTheme.colorScheme.background)
+                .padding(innerPadding)
+                .padding(16.dp)
+        ) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "বর্তমান বকেয়া হিসাব",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    Text(
+                        text = formatAmount(customer.totalDue),
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = if (customer.totalDue > 0) Color(0xFFDC2626) else Color(0xFF15803D)
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            Text(
+                text = "লেনদেনের বিবরণ",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold
+            )
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            if (customer.transactions.isEmpty()) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text("এখনো কোনো লেনদেন যুক্ত করা হয়নি", color = Color.Gray)
+                }
+            } else {
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    items(customer.transactions, key = { it.id }) { tx ->
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = Color.White),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(12.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = if (tx.isDue) "বাকি (+)" else "জমা (-)",
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (tx.isDue) Color(0xFFDC2626) else Color(0xFF15803D)
+                                    )
+                                    Text(
+                                        text = tx.note,
+                                        style = MaterialTheme.typography.bodyMedium
+                                    )
+                                    Text(
+                                        text = tx.dateText,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = Color.Gray
+                                    )
+                                }
+                                Text(
+                                    text = formatAmount(tx.amount),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (tx.isDue) Color(0xFFDC2626) else Color(0xFF15803D)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showTxDialog) {
+        AddTransactionDialog(
+            isDue = txIsDue,
+            onDismiss = { showTxDialog = false },
+            onConfirm = { amount, note ->
+                onAddTransaction(amount, txIsDue, note)
+                showTxDialog = false
+            }
+        )
+    }
+
+    if (confirmDelete) {
+        AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            title = { Text("গ্রাহক মুছে ফেলবেন?") },
+            text = { Text("${customer.name}-এর পুরো হিসাব মুছে যাবে।") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmDelete = false
+                    onDeleteCustomer()
+                }) {
+                    Text("মুছুন", color = Color(0xFFDC2626))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDelete = false }) {
+                    Text("বাতিল")
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun AddCustomerDialog(
+    onDismiss: () -> Unit,
+    onSave: (name: String, phone: String, openingDue: Double) -> Unit
+) {
+    var name by remember { mutableStateOf("") }
+    var phone by remember { mutableStateOf("") }
+    var openingDueText by remember { mutableStateOf("") }
+    var errorText by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("নতুন গ্রাহক যোগ করুন") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = {
+                        name = it
+                        errorText = null
+                    },
+                    label = { Text("গ্রাহকের নাম *") },
+                    singleLine = true
+                )
+                OutlinedTextField(
+                    value = phone,
+                    onValueChange = { phone = it },
+                    label = { Text("মোবাইল নম্বর") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone)
+                )
+                OutlinedTextField(
+                    value = openingDueText,
+                    onValueChange = { openingDueText = it },
+                    label = { Text("আগের বাকি থাকলে (ঐচ্ছিক)") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal)
+                )
+                if (errorText != null) {
+                    Text(errorText!!, color = Color(0xFFDC2626), style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = {
+                if (name.isBlank()) {
+                    errorText = "দয়া করে গ্রাহকের নাম লিখুন"
+                    return@Button
+                }
+                val due = openingDueText.toDoubleOrNull() ?: 0.0
+                onSave(name, phone, due.coerceAtLeast(0.0))
+            }) {
+                Text("সংরক্ষণ")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("বাতিল")
+            }
+        }
+    )
+}
+
+@Composable
+private fun AddTransactionDialog(
+    isDue: Boolean,
+    onDismiss: () -> Unit,
+    onConfirm: (amount: Double, note: String) -> Unit
+) {
+    var amountText by remember { mutableStateOf("") }
+    var note by remember { mutableStateOf("") }
+    var errorText by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (isDue) "নতুন বাকি যুক্ত করুন" else "টাকা জমা নিন") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = amountText,
+                    onValueChange = {
+                        amountText = it
+                        errorText = null
+                    },
+                    label = { Text("টাকার পরিমাণ *") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal)
+                )
+                OutlinedTextField(
+                    value = note,
+                    onValueChange = { note = it },
+                    label = { Text("বিবরণ / নোট") },
+                    singleLine = true
+                )
+                if (errorText != null) {
+                    Text(errorText!!, color = Color(0xFFDC2626), style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = {
+                val amount = amountText.toDoubleOrNull()
+                if (amount == null || amount <= 0.0) {
+                    errorText = "সঠিক টাকার পরিমাণ লিখুন"
+                    return@Button
+                }
+                onConfirm(amount, note)
+            }) {
+                Text("নিশ্চিত করুন")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("বাতিল")
+            }
+        }
+    )
+}
+
+private fun formatAmount(amount: Double): String {
+    val clean = if (amount % 1.0 == 0.0) amount.toLong().toString() else String.format(Locale.US, "%.2f", amount)
+    return "৳ $clean"
+}
+
+private fun currentDateFormatted(): String {
+    val formatter = SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault())
+    return formatter.format(Date())
+}
+
+private const val PREFS_NAME = "bakir_khata_prefs"
+private const val KEY_CUSTOMERS = "customers_json"
+
+private fun saveCustomers(context: Context, customers: List<CustomerAccount>) {
+    val arr = JSONArray()
+    customers.forEach { c ->
+        val cObj = JSONObject().apply {
+            put("id", c.id)
+            put("name", c.name)
+            put("phone", c.phone)
+            val txArr = JSONArray()
+            c.transactions.forEach { t ->
+                txArr.put(
+                    JSONObject().apply {
+                        put("id", t.id)
+                        put("amount", t.amount)
+                        put("isDue", t.isDue)
+                        put("note", t.note)
+                        put("dateText", t.dateText)
+                    }
+                )
+            }
+            put("transactions", txArr)
+        }
+        arr.put(cObj)
+    }
+    context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .edit()
+        .putString(KEY_CUSTOMERS, arr.toString())
+        .apply()
+}
+
+private fun loadCustomers(context: Context): List<CustomerAccount> {
+    val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .getString(KEY_CUSTOMERS, null)
+
+    if (raw.isNullOrBlank()) {
+        return sampleCustomers()
+    }
+
+    return try {
+        val arr = JSONArray(raw)
+        val result = mutableListOf<CustomerAccount>()
+        for (i in 0 until arr.length()) {
+            val cObj = arr.getJSONObject(i)
+            val txList = mutableListOf<TransactionItem>()
+            val txArr = cObj.optJSONArray("transactions") ?: JSONArray()
+            for (j in 0 until txArr.length()) {
+                val tObj = txArr.getJSONObject(j)
+                txList.add(
+                    TransactionItem(
+                        id = tObj.optString("id"),
+                        amount = tObj.optDouble("amount", 0.0),
+                        isDue = tObj.optBoolean("isDue", true),
+                        note = tObj.optString("note"),
+                        dateText = tObj.optString("dateText")
+                    )
+                )
+            }
+            result.add(
+                CustomerAccount(
+                    id = cObj.optString("id"),
+                    name = cObj.optString("name"),
+                    phone = cObj.optString("phone"),
+                    transactions = txList
+                )
+            )
+        }
+        result
+    } catch (_: Exception) {
+        sampleCustomers()
+    }
+}
+
+private fun sampleCustomers(): List<CustomerAccount> = listOf(
+    CustomerAccount(
+        id = "c_1",
+        name = "করিম সাহেব",
+        phone = "01711-000001",
+        transactions = listOf(
+            TransactionItem("t_1", 1200.0, true, "চাল ও তেল", "12 Dec 2026"),
+            TransactionItem("t_2", 500.0, false, "নগদ জমা", "13 Dec 2026")
+        )
+    ),
+    CustomerAccount(
+        id = "c_2",
+        name = "রফিকুল ইসলাম",
+        phone = "01811-000002",
+        transactions = listOf(
+            TransactionItem("t_3", 850.0, false, "সম্পূর্ণ পরিশোধ", "10 Dec 2026"),
+            TransactionItem("t_4", 850.0, true, "মুদি মালামাল", "05 Dec 2026")
+        )
+    )
+)
